@@ -115,3 +115,41 @@ test("varargs before another field use one value, and mixed keyed tables expand 
     assert.equal(list[3], undefined);
   }
 });
+
+test("explicit parent method calls keep the derived instance as receiver", () => {
+  const source = `
+local Base = class("Base")
+function Base:ctor(value) self.value = value end
+function Base:setValue(value) self.value = value end
+local Child = class("Child", Base)
+function Child:ctor(value) Child.super.ctor(self, value) end
+function Child:update(value) Child.super.setValue(self, value) end
+return Child
+`;
+  for (const mode of ["compatible", "syntax"] as const) {
+    const Child = executeConverted(source, mode);
+    const instance = Object.create(Child.prototype);
+    instance.ctor(42);
+    assert.equal(instance.value, 42, `${mode}: parent ctor writes to the instance`);
+    instance.update(7);
+    assert.equal(instance.value, 7, `${mode}: parent method writes to the instance`);
+    assert.equal(Child.super.value, undefined, `${mode}: parent prototype is not mutated`);
+  }
+});
+
+test("nested callbacks preserve the receiver of an explicit parent call", () => {
+  const Child = executeConverted(`
+local Base = class("Base")
+function Base:setValue(value) self.value = value end
+local Child = class("Child", Base)
+function Child:callback(value)
+  return function() Child.super.setValue(self, value) end
+end
+return Child
+`);
+  const instance = Object.create(Child.prototype);
+  const callback = instance.callback(23);
+  callback();
+  assert.equal(instance.value, 23);
+  assert.equal(Child.super.value, undefined);
+});

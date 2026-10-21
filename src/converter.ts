@@ -7,6 +7,8 @@ interface Context {
   indent: number;
   inFunction: boolean;
   selfAsThis: boolean;
+  /** Class owning the currently translated colon method, if statically known. */
+  methodOwner?: string;
 }
 
 const RUNTIME_IMPORTS = [
@@ -203,6 +205,20 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
 
   function callExpression(node: Node, context: Context): string {
     let base = expression(node.base, context);
+    // Common class convention: C.super.method(self, ...) explicitly supplies the
+    // Lua receiver. Our colon methods use JS `this`, so passing it as an ordinary
+    // argument would mutate the parent prototype and shift all parameters.
+    const member = node.base;
+    const parent = member?.base;
+    const firstArgument = node.arguments?.[0];
+    if (context.selfAsThis && context.methodOwner
+      && member?.type === "MemberExpression" && member.indexer === "."
+      && parent?.type === "MemberExpression" && parent.identifier?.name === "super"
+      && parent.base?.type === "Identifier" && parent.base.name === context.methodOwner
+      && firstArgument?.type === "Identifier" && firstArgument.name === "self") {
+      const args = node.arguments.slice(1).map((argument: Node) => expression(argument, context));
+      return `${base}.call(this${args.length ? `, ${args.join(", ")}` : ""})`;
+    }
     if (node.base.type === "Identifier" && LUA51_ENVIRONMENT_CALLS.has(node.base.name)) {
       report(
         node,
@@ -287,7 +303,7 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
     const className = args[0] ? expression(args[0], context) : JSON.stringify(name);
     const base = args[1] ? expression(args[1], context) : undefined;
     if (compatible) return `${pad(context.indent)}const ${name} = luaClass(${className}${base ? `, ${base}` : ""});\n`;
-    return `${pad(context.indent)}class ${name}${base ? ` extends ${base}` : ""} {}\n`;
+    return `${pad(context.indent)}class ${name}${base ? ` extends ${base}` : ""} {${base ? ` static super = ${base}.prototype; ` : ""}}\n`;
   }
 
   function assignmentValues(values: Node[], wanted: number, context: Context): string {
@@ -353,7 +369,8 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
         const target = functionTarget(node, context);
         const parameters = renderParameters(node.parameters ?? []);
         if (target) {
-          const inner = { indent: context.indent + 1, inFunction: true, selfAsThis: target.selfAsThis || context.selfAsThis };
+          const inner = { indent: context.indent + 1, inFunction: true, selfAsThis: target.selfAsThis || context.selfAsThis,
+            methodOwner: target.selfAsThis && node.identifier.base?.type === "Identifier" ? node.identifier.base.name : context.methodOwner };
           output += `${p}${target.target} = function (this: any${parameters ? `, ${parameters}` : ""}) {\n`;
           output += body(node.body, inner);
           return output + `${p}};\n`;

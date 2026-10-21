@@ -38,6 +38,13 @@ node dist/cli.js ./lua-source -o ./typescript-output --report ./conversion-repor
 
 `syntax` mode produces simpler TypeScript-shaped output. It is intended for subsequent manual refactoring and does not preserve every Lua runtime semantic.
 
+For the recognized `class(name, base)` convention, colon methods use JavaScript
+`this`. Explicit parent calls inside a method or its lexical callback, such as
+`View.super.ctor(self, value)`, preserve the instance with
+`View.super.ctor.call(this, value)`. Syntax previews also expose the parent's
+prototype as `static super`; this does not add the compatibility runtime to
+syntax mode or implement an engine-specific lifecycle.
+
 The converter's parser is fixed to the Lua 5.1 grammar. Lua 5.2/5.3-only syntax such as `goto`, labels, integer division, and native bitwise operators is rejected during conversion parsing. Directory analysis has the separate compatibility policy below.
 
 The converter reports constructs that cannot be translated safely. In particular, Lua 5.1 environment functions (`setfenv`, `getfenv`, `module`, `loadstring`), project-specific generic iterators, native userdata, and framework-specific module loading may require adapters or manual migration. Lua 5.1 `unpack` and `select` are provided by the compatibility runtime.
