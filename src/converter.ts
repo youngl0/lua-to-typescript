@@ -249,7 +249,11 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
         const base = expression(node.base, context);
         return property(base, identifierName(node.identifier));
       }
-      case "IndexExpression": return `${expression(node.base, context)}[${expression(node.index, context)}]`;
+      case "IndexExpression":
+        if (!["StringLiteral", "NumericLiteral"].includes(node.index?.type)) {
+          report(node, "warning", "LUA2TS_TABLE_KEY_COERCION", "JavaScript bracket access coerces dynamic Lua keys; preserve object/function identity and numeric versus string keys using a project table adapter.");
+        }
+        return `${expression(node.base, context)}[${expression(node.index, context)}]`;
       case "FunctionDeclaration": return functionExpression(node, context);
       case "CallExpression": return callExpression(node, context);
       case "TableCallExpression": return `${expression(node.base, context)}(${tableExpression(node.arguments, context)})`;
@@ -300,6 +304,9 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
   function classDeclaration(node: Node, context: Context): string {
     const name = identifierName(node.variables[0]);
     const args = node.init[0].arguments ?? [];
+    if (args.length > 2) {
+      report(node, "warning", "LUA2TS_CLASS_BASES_DROPPED", "Only the first base is emitted; additional mixins/native factories require explicit adaptation. Syntax success does not preserve class construction.");
+    }
     const className = args[0] ? expression(args[0], context) : JSON.stringify(name);
     const base = args[1] ? expression(args[1], context) : undefined;
     if (compatible) return `${pad(context.indent)}const ${name} = luaClass(${className}${base ? `, ${base}` : ""});\n`;

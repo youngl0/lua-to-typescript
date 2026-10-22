@@ -5,6 +5,18 @@ import { runInNewContext } from "node:vm";
 import { convertLua } from "../converter.js";
 import { RUNTIME_SOURCE } from "../runtime-source.js";
 
+test("reports dropped mixins and unsafe dynamic table keys", () => {
+  const result = convertLua(`local V = class("V", Base, Events, function() return Node:create() end)
+function V:listen(target, callback) self.listeners[target] = callback end
+return V`, { mode: "compatible" });
+  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_CLASS_BASES_DROPPED" && item.line === 1));
+  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_TABLE_KEY_COERCION" && item.line === 2));
+  assert.equal(result.diagnostics.filter(item => item.severity === "error").length, 0);
+  assertValidTypeScript(result.code);
+  const safe = convertLua(`local t = {}\nt[1] = true\nt["name"] = false`, { mode: "compatible" });
+  assert.equal(safe.diagnostics.length, 0);
+});
+
 function assertValidTypeScript(code: string): void {
   const result = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
