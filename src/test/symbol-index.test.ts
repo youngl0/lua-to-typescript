@@ -18,5 +18,6 @@ test('symbol index flags dynamic access and preserves CRLF offsets and dialect p
   const method = indexLuaSymbols(source)[1]!;
   assert.equal(source.slice(method.start, method.end), 'function V:read(key) return self[key] end');
   assert.equal(method.dynamicAccess, true);
+  assert.equal(indexLuaSymbols('function V:read() return self["helper"]() end')[0]!.dynamicAccess, true);
   assert.throws(() => indexLuaSymbols('function incomplete('));
 });

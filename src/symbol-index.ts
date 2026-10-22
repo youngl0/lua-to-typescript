@@ -31,7 +31,9 @@ export function indexLuaSymbols(source: string): LuaSymbolRange[] {
       if (!node || typeof node !== 'object') return;
       const symbol = name(node);
       if (symbol) references.add(symbol);
-      if (node.type === 'IndexExpression' && !['StringLiteral', 'NumericLiteral'].includes(node.index?.type)) dynamicAccess = true;
+      // Literal bracket keys can also name methods; retain the enclosing module
+      // conservatively until computed references have explicit resolution.
+      if (node.type === 'IndexExpression') dynamicAccess = true;
       for (const [key, value] of Object.entries(node)) {
         if (['loc', 'range', 'comments'].includes(key)) continue;
         if (Array.isArray(value)) value.forEach(visit);
