@@ -241,7 +241,9 @@ export function convertLua(source: string, options: ConvertOptions): ConvertResu
         return context.selfAsThis && node.name === "self" ? "this" : node.name;
       case "NilLiteral": return "undefined";
       case "BooleanLiteral": return String(node.value);
-      case "NumericLiteral": return node.raw;
+      // Lua decimal literals permit padding zeros; TS interprets/rejects them
+      // as legacy octal. Strip decimal padding without changing hex/exponents.
+      case "NumericLiteral": return node.raw.replace(/^0+(?=\d)/, "");
       case "StringLiteral": return JSON.stringify(decodeLuaString(node.raw));
       case "VarargLiteral": return "...luaArgs";
       case "TableConstructorExpression": return tableExpression(node, context);

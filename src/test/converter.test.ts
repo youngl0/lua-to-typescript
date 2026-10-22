@@ -5,6 +5,13 @@ import { runInNewContext } from "node:vm";
 import { convertLua } from "../converter.js";
 import { RUNTIME_SOURCE } from "../runtime-source.js";
 
+test("padded Lua decimals preserve decimal values and valid TypeScript", () => {
+  for (const mode of ["syntax", "compatible"] as const) {
+    const observed = executeConverted('local a,b,c,d,e,f = 030,080,000,000.5,0003e2,0xff\nreturn {a,b,c,d,e,f}', mode);
+    assert.deepEqual(Array.from({length:6},(_,i)=>observed[i+1]),[30,80,0,.5,300,255]);
+  }
+});
+
 test("reports dropped mixins and unsafe dynamic table keys", () => {
   const result = convertLua(`local V = class("V", Base, Events, function() return Node:create() end)
 function V:listen(target, callback) self.listeners[target] = callback end
