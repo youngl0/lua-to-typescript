@@ -1,4 +1,6 @@
 export { convertLua } from "./converter.js";
+export { indexLuaSymbols } from './symbol-index.js';
+export type { LuaSymbolRange } from './symbol-index.js';
 export { RUNTIME_FILE_NAME, RUNTIME_SOURCE } from "./runtime-source.js";
 export type { ConversionMode, ConvertOptions, ConvertResult, Diagnostic } from "./types.js";
 export { analyzeLua, analyzeDirectory } from "./analyzer.js";
