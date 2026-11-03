@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { CLASS_CONTRACT } from "../class-contract.js";
 
 const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
 
@@ -174,4 +175,285 @@ test("analyze CLI successfully indexes compatibility files and reports their par
   const database = JSON.parse(fs.readFileSync(path.join(root, "lua-analysis.json"), "utf8"));
   assert.equal(database.files["break.lua"].parseMode, "5.2");
   assert.equal(database.files["jit.lua"].parseMode, "LuaJIT");
+});
+
+function command(root: string, ...args: string[]) {
+  const result = spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: "utf8", windowsHide: true });
+  assert.equal(result.error, undefined, result.error?.message);
+  return result;
+}
+
+test("blocked directory conversion publishes no partial TS/runtime batch and records Lua diagnostics", t => {
+  const root = fixture(t);
+  const input = path.join(root, "lua");
+  fs.mkdirSync(input);
+  fs.writeFileSync(path.join(input, "a.lua"), "return 1");
+  fs.writeFileSync(path.join(input, "b.lua"), "local function read(t) return t[{}] end; return read({})");
+  const report = path.join(root, "report.json");
+  const result = command(root, input, "--report", report);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /no TypeScript\/runtime artifacts published/);
+  const output = `${input}ts`;
+  assert.equal(fs.existsSync(path.join(output, "a.lua.ts")), false);
+  assert.equal(fs.existsSync(path.join(output, "lua-runtime.ts")), false);
+  const data = JSON.parse(fs.readFileSync(report, "utf8"));
+  assert.equal(data.published, false);
+  assert.ok(data.files[1].diagnostics.some((d: any) => d.severity === "error" && d.sourceName === "b.lua" && d.line === 1 && d.column > 0));
+  // The same manifest owns the failure report, so a fixed rerun can update it.
+  fs.writeFileSync(path.join(input, "b.lua"), "return 2");
+  run(root, input, "--report", report);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).published, true);
+});
+
+test("blocked and parse-failed reruns preserve the previous successful outputs", t => {
+  const root = fixture(t);
+  const input = path.join(root, "input.lua");
+  fs.writeFileSync(input, "return 1");
+  run(root, input);
+  const generated = fs.readFileSync(`${input}.ts`);
+  const runtime = fs.readFileSync(path.join(root, "lua-runtime.ts"));
+  for (const source of ["setfenv(1,{}); return 2", "function ("]) {
+    fs.writeFileSync(input, source);
+    assert.equal(command(root, input).status, 1);
+    assert.deepEqual(fs.readFileSync(`${input}.ts`), generated);
+    assert.deepEqual(fs.readFileSync(path.join(root, "lua-runtime.ts")), runtime);
+  }
+});
+
+test("only unchanged owned outputs can be updated; identical runs leave mtimes unchanged", t => {
+  const root = fixture(t);
+  const input = path.join(root, "input.lua");
+  fs.writeFileSync(input, "return 1");
+  run(root, input);
+  const output = `${input}.ts`;
+  const manifest = `${output}.lua2ts-manifest.json`;
+  const times = [output, manifest, path.join(root, "lua-runtime.ts")].map(file => fs.statSync(file).mtimeMs);
+  run(root, input);
+  assert.deepEqual([output, manifest, path.join(root, "lua-runtime.ts")].map(file => fs.statSync(file).mtimeMs), times);
+  fs.writeFileSync(input, "return 2");
+  run(root, input);
+  assert.match(fs.readFileSync(output, "utf8"), /export default 2/);
+  fs.appendFileSync(output, "\n// human edit\n");
+  const before = fs.readFileSync(output);
+  assert.equal(command(root, input).status, 2);
+  assert.deepEqual(fs.readFileSync(output), before);
+});
+
+test("manual files, runtime changes, and report collisions fail before any code is written", t => {
+  const root = fixture(t);
+  const input = path.join(root, "input.lua");
+  const output = `${input}.ts`;
+  fs.writeFileSync(input, "return 1");
+  fs.writeFileSync(output, "// manual");
+  assert.equal(command(root, input).status, 2);
+  assert.equal(fs.readFileSync(output, "utf8"), "// manual");
+  fs.unlinkSync(output);
+  fs.writeFileSync(path.join(root, "lua-runtime.ts"), "// custom runtime");
+  assert.equal(command(root, input).status, 2);
+  assert.equal(fs.existsSync(output), false);
+  fs.unlinkSync(path.join(root, "lua-runtime.ts"));
+  assert.equal(command(root, input, "--report", output).status, 2);
+  assert.equal(fs.existsSync(output), false);
+  fs.writeFileSync(path.join(root, "report.json"), "manual report");
+  assert.equal(command(root, input, "--report", "report.json").status, 2);
+  assert.equal(fs.existsSync(output), false);
+});
+
+test("input aliases, hardlinks, directory overlap and invalid manifests are protected", t => {
+  const root = fixture(t);
+  const input = path.join(root, "input.lua");
+  fs.writeFileSync(input, "return 1");
+  assert.equal(command(root, input, "-o", input).status, 2);
+  assert.equal(command(root, input, "--report", input).status, 2);
+  const output = path.join(root, "alias.ts");
+  fs.linkSync(input, output);
+  assert.equal(command(root, input, "-o", output).status, 2);
+  assert.equal(fs.readFileSync(input, "utf8"), "return 1");
+  fs.unlinkSync(output);
+  assert.equal(command(root, root, "-o", path.join(root, "nested-output")).status, 2);
+  fs.writeFileSync(`${input}.ts.lua2ts-manifest.json`, "{}");
+  assert.equal(command(root, input).status, 2);
+  assert.equal(fs.existsSync(`${input}.ts`), false);
+});
+
+test("output junction/symlink ancestors cannot redirect publication", t => {
+  const root = fixture(t);
+  fs.mkdirSync(path.join(root, "real"));
+  fs.symlinkSync(path.join(root, "real"), path.join(root, "link"), process.platform === "win32" ? "junction" : "dir");
+  fs.writeFileSync(path.join(root, "input.lua"), "return 1");
+  const result = command(root, "input.lua", "-o", path.join(root, "link", "out.ts"));
+  assert.equal(result.status, 2, result.stderr);
+  assert.equal(fs.existsSync(path.join(root, "real", "out.ts")), false);
+});
+
+test("two single-file conversions reuse an identical runtime without claiming ownership", t => {
+  const root = fixture(t);
+  fs.writeFileSync(path.join(root, "a.lua"), "return 1");
+  fs.writeFileSync(path.join(root, "b.lua"), "return 2");
+  run(root, "a.lua");
+  run(root, "b.lua");
+  const data = JSON.parse(fs.readFileSync(path.join(root, "b.lua.ts.lua2ts-manifest.json"), "utf8"));
+  const runtime = Object.values(data.artifacts).find((entry: any) => entry.role === "runtime") as any;
+  assert.equal(runtime.owned, false);
+});
+
+test("syntax previews and missing option values fail explicitly", t => {
+  const root = fixture(t);
+  fs.writeFileSync(path.join(root, "input.lua"), "return 1");
+  assert.equal(command(root, "input.lua", "--mode", "syntax").status, 1);
+  for (const option of ["-o", "--report", "--mode"]) assert.equal(command(root, "input.lua", option).status, 2);
+  assert.equal(fs.existsSync(path.join(root, "input.lua.ts")), false);
+});
+
+test("verified lexical closures publish normally and still respect coverage protection", t => {
+  const root = fixture(t);
+  const input = path.join(root, "scope.lua");
+  fs.writeFileSync(input, "local x=1; local f=function() return x end; local x=2; return f()");
+  run(root, input, "--report", "scope-report.json");
+  const report = JSON.parse(fs.readFileSync(path.join(root, "scope-report.json"), "utf8"));
+  assert.equal(report.published, true);
+  assert.equal(report.files[0].blocked, false);
+  assert.deepEqual(report.files[0].diagnostics, []);
+  fs.appendFileSync(`${input}.ts`, "\n// user edit\n");
+  const edited = fs.readFileSync(`${input}.ts`);
+  assert.equal(command(root, input).status, 2);
+  assert.deepEqual(fs.readFileSync(`${input}.ts`), edited);
+  fs.writeFileSync(input, "local t={}; return #t");
+  assert.equal(command(root, input).status, 1);
+  assert.deepEqual(fs.readFileSync(`${input}.ts`), edited);
+});
+
+test("verified multiple results publish normally and unknown table bases preserve prior artifacts", t => {
+  const root = fixture(t);
+  const input = path.join(root, "multi.lua");
+  fs.writeFileSync(input, "local function f() return 1,nil,3 end; local t={f()}; return unpack(t,1,3)");
+  run(root, input, "--report", "multi-report.json");
+  const report = JSON.parse(fs.readFileSync(path.join(root, "multi-report.json"), "utf8"));
+  assert.equal(report.published, true);
+  assert.equal(report.files[0].blocked, false);
+  const before = fs.readFileSync(`${input}.ts`);
+  fs.writeFileSync(input, "local function f(t) return t.tag end; return f({})");
+  assert.equal(command(root, input).status, 1);
+  assert.deepEqual(fs.readFileSync(`${input}.ts`), before);
+  fs.writeFileSync(input, "return 1,2");
+  fs.appendFileSync(`${input}.ts`, "\n// manual edit\n");
+  const edited = fs.readFileSync(`${input}.ts`);
+  assert.equal(command(root, input).status, 2);
+  assert.deepEqual(fs.readFileSync(`${input}.ts`), edited);
+});
+
+test("verified typed table keys publish while remaining table blockers and manual edits stay protected", t => {
+  const root = fixture(t);
+  const input = path.join(root, "tables.lua");
+  fs.writeFileSync(input, 'local key={}; local t={[1]=7,["1"]=9,[key]=true}; t.tag=t[key]; return t[1],t["1"],t.tag');
+  assert.equal(command(root, input).status, 0);
+  const output = `${input}.ts`;
+  const runtime = path.join(root, "lua-runtime.ts");
+  const before = fs.readFileSync(output);
+  const runtimeBefore = fs.readFileSync(runtime);
+  assert.match(before.toString(), /luaGet\(t, "tag"\)/);
+  assert.match(before.toString(), /luaSet\(t, "tag",/);
+  fs.writeFileSync(input, "local t={child={}}; return t.child.tag");
+  assert.equal(command(root, input).status, 1);
+  assert.deepEqual(fs.readFileSync(output), before);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+  fs.writeFileSync(input, 'local t={[false]=1}; return t[false]');
+  fs.appendFileSync(output, "\n// manual table edit\n");
+  const edited = fs.readFileSync(output);
+  assert.equal(command(root, input).status, 2);
+  assert.deepEqual(fs.readFileSync(output), edited);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+});
+
+test("verified self methods publish while method blockers and coverage protection retain previous outputs", t => {
+  const root = fixture(t);
+  const input = path.join(root, "methods.lua");
+  const report = path.join(root, "methods-report.json");
+  fs.writeFileSync(input, 'local t={value=7}; function t:m() return self.value end; return t:m(),t.m(t)');
+  assert.equal(command(root, input, "--report", report).status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).published, true);
+  const output = `${input}.ts`;
+  const runtime = path.join(root, "lua-runtime.ts");
+  const before = fs.readFileSync(output);
+  const runtimeBefore = fs.readFileSync(runtime);
+  assert.match(before.toString(), /luaMethodCall\(t, "m",/);
+  assert.doesNotMatch(before.toString(), /\bthis\b|\.prototype/);
+  fs.writeFileSync(input, 'local t={}; function t:m() return self:m() end; return t:m()');
+  assert.equal(command(root, input, "--report", report).status, 1);
+  const failure = JSON.parse(fs.readFileSync(report, "utf8"));
+  assert.equal(failure.published, false);
+  assert.ok(failure.files[0].diagnostics.some((d: any) => d.code === "LUA2TS_CALL_RESULTS_UNSUPPORTED"));
+  assert.deepEqual(fs.readFileSync(output), before);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+  fs.writeFileSync(input, 'local t={}; function t.m(v) return v end; return t.m(9)');
+  fs.appendFileSync(output, "\n// manual method edit\n");
+  const edited = fs.readFileSync(output);
+  assert.equal(command(root, input).status, 2);
+  assert.deepEqual(fs.readFileSync(output), edited);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+});
+
+test("explicit class contract publishes while unsupported class branches and manual edits stay protected", t => {
+  const root = fixture(t);
+  const input = path.join(root, "classes.lua");
+  const report = path.join(root, "class-report.json");
+  fs.writeFileSync(input, 'local A={a=7}; local B={b=9}; local C=class("C",A,B,function() return {tag=2} end); local x=C.new(); return x.a,x.b,x.tag');
+  assert.equal(command(root, input).status, 1, "A global name alone never selects a class contract");
+  assert.equal(command(root, input, "--class-contract", "unknown").status, 2);
+  assert.equal(command(root, input, "--class-contract").status, 2);
+  assert.equal(fs.existsSync(`${input}.ts`), false);
+  const args = [input, "--class-contract", CLASS_CONTRACT, "--report", report];
+  assert.equal(command(root, ...args).status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).files[0].classContract, CLASS_CONTRACT);
+  const output = `${input}.ts`;
+  const runtime = path.join(root, "lua-runtime.ts");
+  const before = fs.readFileSync(output);
+  const runtimeBefore = fs.readFileSync(runtime);
+  assert.match(before.toString(), /"C", A, B,/);
+  assert.doesNotMatch(before.toString(), /\.prototype|\bextends\b/);
+  fs.writeFileSync(input, 'return class("C",{[".isclass"]=true})');
+  assert.equal(command(root, ...args).status, 1);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).published, false);
+  assert.deepEqual(fs.readFileSync(output), before);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+  fs.writeFileSync(input, 'local C=class("C"); return C.new()');
+  fs.appendFileSync(output, "\n// manual class edit\n");
+  const edited = fs.readFileSync(output);
+  assert.equal(command(root, ...args).status, 2);
+  assert.deepEqual(fs.readFileSync(output), edited);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+});
+
+test("class dispatch publication preserves previous outputs on recursion, unknown dispatch and manual edits", t => {
+  const root = fixture(t);
+  const input = path.join(root, "class-dispatch.lua");
+  const report = path.join(root, "class-dispatch-report.json");
+  const args = [input, "--class-contract", CLASS_CONTRACT, "--report", report];
+  const source = 'local D=class("D"); function D:ctor(v) self.tag=v end; local A=class("A"); function A:ctor(v) local other=D.new(v); self.tag=other.tag end; local C=class("C",A); function C:ctor(v) C.super.ctor(self,v) end; return C.new(7).tag';
+  fs.writeFileSync(input, source);
+  assert.equal(command(root, ...args).status, 0);
+  const output = `${input}.ts`;
+  const runtime = path.join(root, "lua-runtime.ts");
+  const before = fs.readFileSync(output);
+  const runtimeBefore = fs.readFileSync(runtime);
+  assert.equal(command(root, ...args).status, 0, "Identical verified input can be safely regenerated");
+  assert.deepEqual(fs.readFileSync(output), before);
+  for (const blocked of [
+    'local A=class("A"); local B=class("B"); function A:ctor() B.new() end; function B:ctor() A.new() end; return A.new()',
+    'local C=class("C"); local function get() return C end; function C:ctor() get().new() end; return C.new()',
+  ]) {
+    fs.writeFileSync(input, blocked);
+    assert.equal(command(root, ...args).status, 1);
+    const result = JSON.parse(fs.readFileSync(report, "utf8"));
+    assert.equal(result.published, false);
+    assert.ok(result.files[0].diagnostics.some((d: any) => d.code === "LUA2TS_CALL_RESULTS_UNSUPPORTED" && d.line && d.column));
+    assert.deepEqual(fs.readFileSync(output), before);
+    assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
+  }
+  fs.writeFileSync(input, source);
+  fs.appendFileSync(output, "\n// manual dispatch edit\n");
+  const edited = fs.readFileSync(output);
+  assert.equal(command(root, ...args).status, 2);
+  assert.deepEqual(fs.readFileSync(output), edited);
+  assert.deepEqual(fs.readFileSync(runtime), runtimeBefore);
 });

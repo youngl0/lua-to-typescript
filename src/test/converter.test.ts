@@ -4,6 +4,14 @@ import ts from "typescript";
 import { runInNewContext } from "node:vm";
 import { convertLua } from "../converter.js";
 import { RUNTIME_SOURCE } from "../runtime-source.js";
+import type { ConvertOptions } from "../types.js";
+import { CLASS_CONTRACT } from "../class-contract.js";
+
+// Legacy emitter tests exercise explicitly requested previews, not publishable output.
+function previewLua(source: string, options: ConvertOptions) {
+  const result = convertLua(source, { ...options, includeBlockedPreview: true });
+  return { ...result, code: result.previewCode ?? result.code };
+}
 
 test("padded Lua decimals preserve decimal values and valid TypeScript", () => {
   for (const mode of ["syntax", "compatible"] as const) {
@@ -12,16 +20,16 @@ test("padded Lua decimals preserve decimal values and valid TypeScript", () => {
   }
 });
 
-test("reports dropped mixins and unsafe dynamic table keys", () => {
+test("blocks unselected class contracts and unknown table bases", () => {
   const result = convertLua(`local V = class("V", Base, Events, function() return Node:create() end)
 function V:listen(target, callback) self.listeners[target] = callback end
 return V`, { mode: "compatible" });
-  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_CLASS_BASES_DROPPED" && item.line === 1));
-  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_TABLE_KEY_COERCION" && item.line === 2));
-  assert.equal(result.diagnostics.filter(item => item.severity === "error").length, 0);
-  assertValidTypeScript(result.code);
+  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_CLASS_UNSUPPORTED" && item.line === 1));
+  assert.ok(result.diagnostics.some(item => item.code === "LUA2TS_TABLE_BASE_UNSUPPORTED" && item.line === 2));
+  assert.equal(result.blocked, true);
+  assert.equal(result.code, "");
   const safe = convertLua(`local t = {}\nt[1] = true\nt["name"] = false`, { mode: "compatible" });
-  assert.equal(safe.diagnostics.length, 0);
+  assert.equal(safe.blocked, false, "Verified plain numeric and named-key tables are supported");
 });
 
 function assertValidTypeScript(code: string): void {
@@ -31,6 +39,29 @@ function assertValidTypeScript(code: string): void {
   });
   assert.deepEqual(result.diagnostics ?? [], []);
 }
+
+test("JavaScript-style output infers runtime results and keeps dynamic slot annotations", () => {
+  const result = convertLua('local function collect(v,...) return {v,...} end; local t=collect(1,nil,3); local item=t[1]; local plain={1,2}; local scalar=1; scalar=false; return item,scalar,plain[2]', { mode: "compatible" });
+  assert.equal(result.blocked, false, JSON.stringify(result.diagnostics));
+  assert.match(result.code, /let t = luaFirst\(/);
+  assert.match(result.code, /let item = luaGet\(/);
+  assert.match(result.code, /let plain = luaTable\(/);
+  assert.match(result.code, /let scalar: any = 1/);
+  assert.match(result.code, /\(v: any = undefined, \.\.\.luaArgs: any\[\]\) =>/);
+  assert.match(result.code, /luaTable\(\[\(\) => \(\{ kind: "value", value: v \}\)\], \(\) => luaValues\(\[luaMulti\(luaArgs\)\]\)\)/);
+  assert.doesNotMatch(result.code, /as const|\.map\(/);
+});
+
+test("verified table methods emit lexical self parameters and explicit receiver calls", () => {
+  const source = 'local t={}; function t:m(v) local self=self; return self,v end; return t:m(7),t.m(t,9)';
+  const result = convertLua(source, { mode: "compatible", sourceName: "method.lua" });
+  assert.equal(result.blocked, false, JSON.stringify(result.diagnostics));
+  assert.match(result.code, /luaSet\(t, "m", \(self: any = undefined, v: any = undefined\) =>/);
+  assert.match(result.code, /luaMethodCall\(t, "m", \(\) => luaValues\(\[7\]\)\)/);
+  assert.match(result.code, /luaFieldCall\(luaGet\(t, "m"\), luaValues\(\[t, 9\]\), "m"\)/);
+  assert.doesNotMatch(result.code, /\bthis\b|\.prototype/);
+  assert.equal(convertLua(source, { mode: "compatible", sourceName: "method.lua" }).code, result.code);
+});
 
 test("converts a class, method, table and pairs loop in compatible mode", () => {
   const lua = `
@@ -51,13 +82,13 @@ end
 
 return View
 `;
-  const result = convertLua(lua, { mode: "compatible", sourceName: "view.lua" });
+  const result = previewLua(lua, { mode: "compatible", sourceName: "view.lua" });
   assertValidTypeScript(result.code);
-  assert.match(result.code, /const View = luaClass\("View", BaseView\)/);
-  assert.match(result.code, /View\.prototype\.ctor = function/);
-  assert.match(result.code, /for \(const \[_, value\] of luaIpairs\(items\)\)/);
+  assert.match(result.code, /luaCall\(luaClassUnverified, luaValues\(\["View", BaseView\]\)\)/);
+  assert.match(result.code, /luaSet\(View, "ctor",/);
+  assert.match(result.code, /for \(const \[_, value(?:\$\d+)?\] of luaIpairs\(items\)\)/);
   assert.match(result.code, /export default View/);
-  assert.equal(result.diagnostics.filter((item) => item.severity === "error").length, 0);
+  assert.equal(result.blocked, true);
 });
 
 test("uses Lua truthiness and table helpers in compatible mode", () => {
@@ -67,18 +98,18 @@ if 0 and values then
     values[1] = nil
 end
 `;
-  const result = convertLua(lua, { mode: "compatible" });
+  const result = previewLua(lua, { mode: "compatible" });
   assertValidTypeScript(result.code);
   assert.match(result.code, /luaTable/);
   assert.match(result.code, /luaTruthy\(luaAnd/);
-  assert.match(result.code, /values\[1\] = luaFirst\(undefined\)/);
+  assert.match(result.code, /luaSet\(values,/);
 });
 
 test("uses Lua 5.1 grammar and rejects Lua 5.2 goto syntax", () => {
-  assert.throws(
-    () => convertLua("goto done\n::done::\n", { mode: "compatible" }),
-    /unexpected|identifier|symbol|expected/i,
-  );
+  const result = convertLua("goto done\n::done::\n", { mode: "compatible" });
+  assert.equal(result.blocked, true);
+  assert.equal(result.code, "");
+  assert.equal(result.diagnostics[0]?.code, "LUA2TS_PARSE_ERROR");
 });
 
 test("maps Lua 5.1 unpack and diagnoses environment functions", () => {
@@ -87,14 +118,14 @@ local values = {10, 20}
 local a, b = unpack(values)
 setfenv(1, {})
 `;
-  const result = convertLua(lua, { mode: "compatible" });
+  const result = previewLua(lua, { mode: "compatible" });
   assertValidTypeScript(result.code);
-  assert.match(result.code, /luaUnpack\(values\)/);
+  assert.match(result.code, /luaCall\(luaUnpack, luaValues\(\[values\]\)\)/);
   assert.ok(result.diagnostics.some((item) => item.code === "LUA2TS_LUA51_ENVIRONMENT"));
 });
 
 function executeConverted(source: string, mode: "compatible" | "syntax" = "compatible"): any {
-  const result = convertLua(source, { mode });
+  const result = previewLua(source, { mode });
   assertValidTypeScript(result.code);
   const runtime: Record<string, unknown> = {};
   const compile = (code: string): string => ts.transpileModule(code, {
@@ -135,7 +166,7 @@ test("varargs before another field use one value, and mixed keyed tables expand 
   }
 });
 
-test("explicit parent method calls keep the derived instance as receiver", () => {
+test("verified parent ctor calls publish with explicit receiver and deterministic JavaScript-style output", () => {
   const source = `
 local Base = class("Base")
 function Base:ctor(value) self.value = value end
@@ -143,32 +174,28 @@ function Base:setValue(value) self.value = value end
 local Child = class("Child", Base)
 function Child:ctor(value) Child.super.ctor(self, value) end
 function Child:update(value) Child.super.setValue(self, value) end
-return Child
+local x=Child.new(7)
+x:update(9)
+return x.value,x.class==Child
 `;
-  for (const mode of ["compatible", "syntax"] as const) {
-    const Child = executeConverted(source, mode);
-    const instance = Object.create(Child.prototype);
-    instance.ctor(42);
-    assert.equal(instance.value, 42, `${mode}: parent ctor writes to the instance`);
-    instance.update(7);
-    assert.equal(instance.value, 7, `${mode}: parent method writes to the instance`);
-    assert.equal(Child.super.value, undefined, `${mode}: parent prototype is not mutated`);
-  }
+  const options = { mode: "compatible" as const, classContract: CLASS_CONTRACT, sourceName: "class-dispatch.lua" };
+  const result = convertLua(source, options);
+  assert.equal(result.blocked, false, JSON.stringify(result.diagnostics));
+  assertValidTypeScript(result.code);
+  assert.match(result.code, /luaGet\(luaGet\(Child, "super"\), "ctor"\)/);
+  assert.match(result.code, /luaValues\(\[self(?:\$\d+)?, value(?:\$\d+)?\]\)/);
+  assert.doesNotMatch(result.code, /\.prototype|\bthis\b|\.call\(/);
+  assert.deepEqual(convertLua(source, options), result);
 });
 
-test("nested callbacks preserve the receiver of an explicit parent call", () => {
-  const Child = executeConverted(`
-local Base = class("Base")
-function Base:setValue(value) self.value = value end
-local Child = class("Child", Base)
-function Child:callback(value)
-  return function() Child.super.setValue(self, value) end
-end
-return Child
-`);
-  const instance = Object.create(Child.prototype);
-  const callback = instance.callback(23);
-  callback();
-  assert.equal(instance.value, 23);
-  assert.equal(Child.super.value, undefined);
+test("unselected class previews preserve every extra parent expression", () => {
+  for (const mode of ["compatible", "syntax"] as const) {
+    const result = previewLua('local A={}; local B={}; local function effect() return {} end; local C=class("C",A,B,effect()); return C', { mode });
+    assert.equal(result.blocked, true);
+    assertValidTypeScript(result.code);
+    assert.match(result.code, /luaClassUnverified/);
+    assert.match(result.code, /"C", A, B,/);
+    assert.match(result.code, /effect/);
+    assert.doesNotMatch(result.code, /extends|\.prototype/);
+  }
 });

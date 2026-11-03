@@ -74,8 +74,8 @@ test("invalid source still fails and analysis fallback does not change converter
   assert.equal(malformed.diagnostics[0].code, "LUA_ANALYSIS_PARSE_ERROR");
   const newer = "goto done\n::done::\nreturn {}";
   assert.equal(analyzeLua(newer).parseMode, "LuaJIT");
-  assert.throws(() => convertLua(newer, { mode: "compatible" }));
-  assert.throws(() => convertLua("local value = 0ULL", { mode: "compatible" }));
+  assert.equal(convertLua(newer, { mode: "compatible" }).blocked, true);
+  assert.equal(convertLua("local value = 0ULL", { mode: "compatible" }).blocked, true);
   const ordinary = analyzeLua("local Local = Global\nreturn Local");
   assert.equal(ordinary.parseMode, "5.1");
   assert.deepEqual(ordinary.globals.map((item) => item.name), ["Global"]);

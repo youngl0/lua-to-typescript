@@ -8,7 +8,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test --test-isolation=none dist/test/*.test.js"
+    "test": "npm run build && node --test --test-isolation=none dist/test/*.test.js",
+    "test:differential": "npm run build && node --test --test-isolation=none dist/test/differential.test.js",
+    "test:differential:luajit": "npm run build && node dist/test/run-luajit.js"
   },
   "dependencies": {
     "luaparse": "^0.3.1"

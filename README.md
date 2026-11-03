@@ -18,36 +18,287 @@ node dist/cli.js input.lua
 node dist/cli.js ./lua-source
 ```
 
-Only an input path is required. Output stays beside the input:
+Only an input path is required. Successful output stays beside the input:
 
 - File: `D:/scripts/input.lua` → `D:/scripts/input.lua.ts`.
 - Directory: `D:/scripts/lua-source` → `D:/scripts/lua-sourcets`.
 - Nested files keep their relative paths: `lua-source/sub/view.lua` → `lua-sourcets/sub/view.lua.ts`.
-- Empty input directories also create an empty output directory.
+- Empty input directories also create an output directory and ownership manifest.
 
 Relative paths are resolved from the current working directory. Absolute paths and directory paths with a trailing separator are also supported. The default mode is `compatible`.
+
+For readable business classes following the inspected manual migration style,
+use `--mode migration --migration-profile rules.json`. This separate mode emits
+**ES2015 migration drafts with TypeScript types**, ordinary classes, `this`,
+explicit imports and configured records/arrays/Maps, without `lua-runtime.ts`.
+The emitted source is checked for newer syntax/APIs. See
+[migration rules and configuration](docs/migration-mode.md). Draft publication
+does not certify Lua equivalence or Creator integration; unresolved contracts
+block the batch. Existing output ownership and manual-edit protection still apply.
+
+Generated `.ts` files use JavaScript-style code: `let`/`const`, functions and
+arrows, ordinary objects, destructuring and standard ES module imports/exports.
+Keep only the type annotations needed for strict checking and Lua's dynamic
+slots/parameters; let TypeScript infer runtime results where possible. The
+converter does not generate interfaces, enums, namespaces, decorators or type
+assertions in publishable modules. Runtime protocol types live in the separate
+pure-language runtime. Strict checking and semantic validation remain required;
+this style does not replace Lua semantics with JavaScript behavior.
 
 Optional output paths, modes, and reports:
 
 ```powershell
 node dist/cli.js input.lua -o output.ts --mode syntax
 node dist/cli.js ./lua-source -o ./typescript-output --report ./conversion-report.json
+node dist/cli.js input.lua --class-contract cocos2dx-functions-a4066bb9
 ```
 
-`compatible` mode emits `lua-runtime.ts` beside generated files and preserves common Lua behavior such as truthiness, 1-based tables, `pairs`, `ipairs`, multiple returns, and the common `class(name, base)` pattern.
+Conversion now fails closed. `ConvertResult.blocked` is true and `code` is empty
+when parsing or semantic validation fails. Diagnostics include the Lua source name
+and 1-based line/column; generated TypeScript parser diagnostics identify their
+separate TypeScript source. Parse failures return structured diagnostics rather
+than throwing. Callers must check `blocked` before consuming output.
 
-`syntax` mode produces simpler TypeScript-shaped output. It is intended for subsequent manual refactoring and does not preserve every Lua runtime semantic.
+The current publishable `compatible` subset includes lexical locals/closures,
+expression-list assignment, direct local calls, zero/multiple returns, function
+varargs, truthiness/short circuit, verified literal arithmetic/ASCII comparisons,
+control flow, literal numeric loops, and the restricted table/method/builtin forms below.
+This is a corpus-tested subset, not a proof for arbitrary Lua programs.
 
-For the recognized `class(name, base)` convention, colon methods use JavaScript
-`this`. Explicit parent calls inside a method or its lexical callback, such as
-`View.super.ctor(self, value)`, preserve the instance with
-`View.super.ctor.call(this, value)`. Syntax previews also expose the parent's
-prototype as `static super`; this does not add the compatibility runtime to
-syntax mode or implement an engine-specific lifecycle.
+Unknown table bases, unresolved dispatch, general metatables, unselected class contracts, shared
+global environments, require/module caches, generic iterators, byte strings and
+unverified operators remain blocked. Global `class` calls require explicit contract
+selection. `syntax` mode is always blocked because it is a semantic preview.
+
+The optional [inspected class contract](docs/class-contract.md) supports verified
+pure-table multiple inheritance and function-parent factories. It is pinned to
+the original functions.lua hash and checked against an original-source Lua oracle.
+All parent expressions/results are preserved, including nil registration barriers,
+last-factory selection, and factory-before-ctor execution. Native classes/userdata,
+metadata mutation and unresolved/recursive dispatch remain blocked. No Agent
+configuration or external Creator project is needed to select the converter option.
+Class call analysis distinguishes receiver identities and ancestry: explicit
+same-name `super.ctor` calls and constructors/factories creating another proven
+class no longer merge every class's ctor into a false recursive cycle. Unknown
+parent identities, actual cycles and unresolved dispatch still block publication.
+
+Binding resolution distinguishes every local declaration, parameter and loop slot.
+All initializer expressions see the preceding bindings; `local function f` binds
+`f` before its body is resolved, whereas `local f = function ...` resolves the
+initializer before introducing the new `f`. Block locals and parameters may shadow
+other locals or builtins. Builtin/class rewrites apply only to unresolved global
+names. Repeated names, TypeScript keywords and generated helpers receive distinct
+deterministic emitted names; property names are not renamed. Locals use mutable
+`let` bindings, preserving captured slots and per-iteration initialization.
+Numeric loop control is separate from the mutable user-visible variable.
+`repeat` body locals remain visible in the `until` condition.
+
+Direct calls to known local function initializers/declarations are supported when
+their bindings are never reassigned and their call graph has no recursive cycle.
+They may return zero, one or multiple values and accept varargs. Calls through
+general local aliases and reassigned targets remain blocked. Known function
+parameters and local results of unchanged direct function factories can be called
+when every possible origin is a generated function and the call graph is acyclic.
+Recursive calls remain blocked because proper Lua tail-call/stack behavior has not
+been implemented. Local functions shadowing builtin names use the same protocol.
+Assignments to local function variables and named function definitions targeting
+existing locals preserve their slots; invoking such reassigned targets still
+requires a future call/result analysis. Class methods require the explicit class
+contract and the receiver/dispatch proofs described in its contract document.
+
+On proven generated plain tables, `function t:m(...)` creates an ordinary field
+function with a hidden first `self` parameter. `function t.m(...)`, constructor
+function fields and assigned function fields use exactly their explicit parameter
+lists. There is no JS `this` binding or prototype dispatch in publishable methods.
+`self` is a mutable lexical slot: explicit parameters, block locals and loop locals
+can shadow it, and nested functions capture the corresponding slot. An explicit
+parameter named `self` in a colon definition shadows the hidden receiver parameter.
+
+Colon calls evaluate their receiver once, fetch the method, then evaluate explicit
+arguments and prepend the saved receiver as one argument. Dot calls and calls via
+literal identifier-string keys such as `t["m"](...)` pass only explicit arguments.
+Neither style binds a function to the table where it was defined. Field replacement,
+deletion or receiver-variable rebinding during argument evaluation cannot change
+the saved callee/receiver. Varargs, zero/multiple returns and parentheses use the
+same result-adjustment protocol as direct local calls. Missing/nonfunction fields
+raise the verified Lua field/method error after argument evaluation.
+
+Method admission conservatively collects possible field function origins across
+all tables and all writes in the chunk, including aliases and computed field
+writes. It checks method/direct-call graph cycles together. Fields can be replaced
+when their possible callable origins are known and nonrecursive. Unknown origins,
+computed call keys, calls through extracted local aliases, unknown callable parameters
+and unresolved function factories remain blocked. Sharing a field name across unrelated
+tables can conservatively block an otherwise safe program; this is not a general
+points-to or control-flow analysis.
+
+Table access through a method parameter/implicit receiver requires its type to be
+proven from all possible known call arguments and later assignments. Colon syntax
+alone does not prove that `self` is a table: a dot call may supply a scalar or omit
+the argument. Unknown/mixed receiver types and uncalled methods whose body needs
+an unproven table receiver remain blocked. These call-derived parameter facts are
+limited to known field functions and statically resolved callbacks/factories;
+ordinary unknown parameter-call behavior is not enabled.
+
+Scalar contexts take one value (zero results become nil). In arguments, assignments
+and returns, only the final unparenthesized call/vararg expands; other expressions
+contribute one value. Parenthesized calls/varargs always contract to one value.
+`return`, fallthrough, and empty varargs retain zero-result identity rather than
+becoming a single nil. Nil positions and trailing nils retain their counts.
+The converter recovers parentheses from lexer tokens without rewriting source or
+changing Lua ranges/diagnostic locations; call-argument delimiters are excluded.
+
+Chunk-level zero/multiple returns are supported. A generated default export may be
+a `LuaMultiple` runtime value: use `luaIsMultiple(value)` and `value.values` when
+inspecting it externally, or `luaFirst` to request one value. Ordinary scalar
+exports retain their existing shape. Conditional/nested chunk returns and chunk
+environment varargs remain blocked until module execution is implemented.
+
+Evaluation tests use Lua 5.1.5 as the current reference. Callees/arguments and RHS
+lists evaluate once in order; excess RHS expressions still run. Assignment writes
+occur right to left. Indexed destinations preserve Lua 5.1's distinction between
+local-register references, eagerly loaded upvalues/computed addresses, and snapshots
+at later conflicting local LHS targets. Indexed reads, constructor keys and equality
+comparisons also retain local-register reads after a later callback, while
+upvalues/computed operands are captured earlier. LuaJIT must pass its own lane before this
+implementation can claim equivalent behavior there.
+
+Plain generated tables support list fields, named fields and trailing call/vararg
+expansion. Only the final list field expands, and keyed values always contract.
+Storage keeps number, string, boolean, generated-table and function keys distinct,
+without JavaScript property coercion. Keys can be computed or supplied by function
+parameters. Numeric-looking strings (`"1"`) remain separate from numbers, signed
+zeros share a numeric entry, and infinite numeric keys are supported. Nil/NaN reads
+return nil; nil/NaN writes raise the Lua error, including constructor writes and
+nil-valued assignments. Strings remain limited by the separate ASCII/escape guard.
+Foreign host objects, symbols and userdata are outside the supported runtime domain.
+
+Both `t.name` and `t["name"]` use the same runtime accessors. Bases must still be
+proven generated plain tables from initializers/assignments or known local return
+expressions. Prototype names such as `__proto__`, `constructor` and `toString` are
+ordinary entries. Aliases share mutations; tables/functions used as keys retain
+reference identity. Fresh tables/closures are distinct even with identical contents,
+and self/cyclic table references do not copy or stringify keys. Assigning nil
+deletes only the selected typed key.
+
+Constructor field callbacks evaluate fields once in source order and stop at the
+first error; later keyed fields and an expanding tail do not execute after an
+invalid key. Constructors mixing list fields and possibly numeric explicit keys
+remain blocked because Lua's list-write batching can change collision results.
+Proven string, boolean, table and function keys may coexist with list fields.
+Nil keys may also coexist, but always raise an error before returning a table.
+
+Unknown/nested table bases (for example `t.child.name` without a proof of the child's
+type), unresolved method calls/receivers, metatables, `pairs`/`ipairs`/`next`,
+raw table builtins and `#` remain blocked. This does not claim a general Lua table
+implementation or Lua iteration order. For external JavaScript consumers, use
+`luaGet(table, key)`/`luaSet(table, key, value)`. Native JS property access on the
+inspection facade cannot distinguish numeric and string properties, and does not
+represent the supported key/identity contract.
+
+`type` supports argument-list adjustment, including the zero-argument error;
+`tostring` remains restricted to verified literal forms. `select` accepts a literal
+`"#"` or signed 32-bit integer index, preserves nil counts, returns zero values past
+the end, and reports index-zero/negative-underflow errors. `unpack` requires a proven
+plain table and explicit literal signed 32-bit start/end bounds, with at most 1000
+result slots. Boundary/range arithmetic that could overflow a Lua 5.1 integer is
+blocked. Default bounds (which depend on table length) remain blocked.
+
+Diagnostic tools can explicitly request `{ includeBlockedPreview: true }` from
+`convertLua`; only then is `previewCode` returned for blocked input. It must never
+be published or treated as passing conversion. There is no CLI bypass. Legacy
+emitter tests request previews explicitly; differential tests distinguish supported
+equivalence from known incompatibilities that must stay blocked.
+
+The CLI validates the entire batch before writing TS/runtime artifacts. Any
+semantic/parser failure exits 1 without publishing any TS/runtime from that batch.
+An explicitly requested JSON report may still be written with `published: false`.
+Previous successful artifacts remain in place on failed reruns; consumers must
+honor the exit status/report rather than infer success from file existence.
+
+Successful publication writes `<output-file>.lua2ts-manifest.json`, or
+`<output-directory>/.lua2ts-manifest.json` in directory mode. Manifests record
+SHA-256 content hashes, source hashes per artifact, role and ownership. Existing
+files can be updated only when the manifest owns them and their bytes still match
+the recorded hash. Generated-file banners do not grant ownership; existing outputs
+from older versions need a new output destination. An identical runtime shared by
+another conversion can be reused read-only without claiming ownership.
+
+Input aliases, `.lua` destinations, linked output paths (including ancestor
+junctions), hardlinks, destination collisions and output directories inside the
+input tree are rejected. Reports and manifests receive the same protection.
+Protection/I/O failures exit 2. There is no force-overwrite flag. Unchanged files
+are not rewritten. Publication stages sibling temporary files, uses a manifest
+lock, rechecks hashes before replacement, and rolls back completed replacements
+on ordinary I/O failure. This is not a crash-safe multi-file transaction and does
+not guarantee safety against a simultaneous external editor changing paths after
+the final checks. A leftover lock after a crash requires manual inspection.
+
+## Differential tests
+
+```powershell
+$env:LUA_EXECUTABLE = 'C:/lua-5.1.5_Win64_bin/lua.exe'
+npm test
+npm run test:differential
+
+# Separate required LuaJIT lane; fails if LuaJIT is unavailable.
+$env:LUAJIT_EXECUTABLE = 'C:/path/to/luajit.exe'
+npm run test:differential:luajit
+```
+
+The default required oracle is `LUA_EXECUTABLE` or `lua`; it must identify as Lua
+5.1 or LuaJIT 2.x. The separate LuaJIT command uses `LUAJIT_EXECUTABLE` or `luajit`.
+Neither lane skips missing interpreters, startup failures, nonzero exits, timeouts
+or malformed oracle output. Interpreter availability is checked before cases are
+registered. No engine/framework dependencies or interpreter downloads are needed.
+
+For runs that remove input files, old artifacts are retained rather than deleted;
+use the current report's file list to select outputs. Failed runs also leave earlier
+successful files in place. Manifests track ownership, not a clean output tree.
+
+Original Lua executes in a separate process over UTF-8 stdin; generated TS and the
+runtime execute in a fresh VM. A private observation protocol compares result
+counts (including nil slots), scalar types/values, string bytes, reference alias
+identity, print event order and captured errors. Numeric values compare as doubles;
+NaN/Infinity spellings are normalized. Table contents must be observed explicitly
+through scalar expressions; opaque reference tokens do not compare table shapes.
+The corpus checks explicit user errors, nil/NaN table-key errors, plain-table
+field/method call errors and supported `type`/`select` argument
+errors, without claiming that all Lua/JS messages or stack traces are equivalent.
+Process/VM timeouts bound execution. Publishable fixtures and the runtime also
+pass strict TypeScript checking in memory.
+
+Known regressions assert the original Lua result, a structured conversion blocker
+and empty normal output. Most previews must still differ. Dynamic concatenation
+in the original mixed-key example and two local-class shadowing fixtures explicitly
+assert equivalent previews but retain independent operator blockers; partial
+fixes do not authorize those features.
+Fully verified fixes promote their fixtures into the passing equivalence corpus
+and remove only the corresponding blockers. These are not skipped/expected-failure
+tests. Promoted cases include block scope, declaration timing, builtin shadowing,
+argument expansion, parenthesized result contraction, assignment addresses,
+table-tail expansion, prototype leakage, ordinary colon methods and self shadowing.
+The mixed-key example now passes
+when observing its two fields directly; its original dynamic concatenation remains
+blocked independently. Table cases also check typed keys, aliases/cycles, function
+identity, member access, nil deletion, fault timing and callback/register behavior.
+Method cases check colon/dot definitions and calls, self scope/rebinding, receiver
+evaluation, callee capture, field replacement, varargs/results and argument-error
+ordering. Recursive dispatch and unresolved receiver/target proofs retain explicit
+blockers. Class contract cases cover ordered inheritance, false fallback, live
+parent fields, factory selection/timing, construction, metadata identity, nil
+barriers, multi-return parent expansion, same-name super ctor chains, creation of
+other classes, instance-owned ctor fields, callback receiver/argument separation,
+live ctor replacement and callee capture before argument effects. CLI tests cover
+successful dispatch regeneration and preservation of previous output/runtime on
+recursive or unknown dispatch, together with manual-edit protection. Diagnostic class previews remain
+unpublishable and no longer discard extra parent arguments.
 
 The converter's parser is fixed to the Lua 5.1 grammar. Lua 5.2/5.3-only syntax such as `goto`, labels, integer division, and native bitwise operators is rejected during conversion parsing. Directory analysis has the separate compatibility policy below.
 
-The converter reports constructs that cannot be translated safely. In particular, Lua 5.1 environment functions (`setfenv`, `getfenv`, `module`, `loadstring`), project-specific generic iterators, native userdata, and framework-specific module loading may require adapters or manual migration. Lua 5.1 `unpack` and `select` are provided by the compatibility runtime.
+Lua 5.1 environment functions (`setfenv`, `getfenv`, `module`, `loadstring`), generic
+iterators, native userdata and framework-specific loading are blockers.
+`unpack`/`select` support only the verified forms documented above.
 
 ## Analyze a Lua directory
 

@@ -5,6 +5,7 @@ declare module "luaparse" {
     locations?: boolean;
     ranges?: boolean;
     scope?: boolean;
+    wait?: boolean;
   }
 
   export function parse(source: string, options?: ParseOptions): any;

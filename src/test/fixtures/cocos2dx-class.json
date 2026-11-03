@@ -1,0 +1,12 @@
+{
+  "contract": "cocos2dx-functions-a4066bb9",
+  "source": "cocos/cocos2d/functions.lua",
+  "sourceSha256": "a4066bb99e7218e1c4adb0ae9da117e2d1b3171de8b2e1697c09f738c9cdf5ba",
+  "sections": [
+    "1-43 (license and captured locals)",
+    "166-186 (setmetatableindex)",
+    "229-300 (class)"
+  ],
+  "snapshotSha256": "636b0700631b8ae75c7fef6cd1376118793b4b03609983a74071a0356afc8174",
+  "excluded": "Other module bodies and engine initialization are not executed. Native .isclass/userdata branches remain blocked."
+}
